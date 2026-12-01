@@ -55,4 +55,34 @@ describe("MigrationsLedger - browser DB matrix", {tags: ["dummy"]}, () => {
       expect((await MigrationsLedger.appliedVersions(db)).length).toEqual(originalCount)
     })
   })
+
+  // `markApplied` writes the missing versions through `db#insertMultiple`, which builds a
+  // driver-specific multi-row `INSERT ... VALUES`. Every driver in the matrix implements
+  // `insertSql` separately, so the batched baseline is exercised here and not only against
+  // SQLite: a driver that cannot take a multi-value insert into a primary-key ledger table
+  // would otherwise surface first as a failed tenant provision.
+  it("baselines a batch of versions through a multi-row INSERT against the real database driver", async () => {
+    await Configuration.current().ensureConnections(async (dbs) => {
+      const db = dbs.default
+      const versions = Array.from({length: 12}, (_unused, index) => `ledger-batch-browser-spec-${String(index).padStart(2, "0")}`)
+
+      const recorded = await MigrationsLedger.markApplied(db, versions)
+
+      expect(recorded.sort()).toEqual([...versions].sort())
+
+      try {
+        const ledgerVersions = await MigrationsLedger.appliedVersions(db)
+
+        for (const version of versions) {
+          expect(ledgerVersions.includes(version)).toBeTrue()
+        }
+      } finally {
+        for (const version of versions) {
+          await MigrationsLedger.removeVersion(db, version)
+        }
+      }
+
+      expect((await MigrationsLedger.appliedVersions(db)).some((version) => versions.includes(version))).toBeFalse()
+    })
+  })
 })

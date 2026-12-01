@@ -2,6 +2,7 @@
 
 import {describe, expect, it} from "../../src/testing/test.js"
 import MigrationsLedger from "../../src/database/migrations-ledger.js"
+import RequestTiming from "../../src/http-server/client/request-timing.js"
 import {createTenantTestConfiguration} from "../helpers/tenant-test-helpers.js"
 
 /**
@@ -112,6 +113,42 @@ describe("MigrationsLedger", () => {
           "20260103000000"
         ])
       })
+    } finally {
+      await cleanup()
+    }
+  })
+
+  // Tenant provisioning baselines a whole application's migration history into every
+  // fresh tenant database (`SchemaCloner` / TensorBuzz's `ensureTenantTablesFast` →
+  // `baselineFromDatabase`), which for the TensorBuzz backend is ~280 versions per
+  // provision. Recorded one INSERT per version, that was ~280 round trips per tenant on
+  // top of the structure load — the cost behind the 60s `beforeAll` blowout recorded in
+  // TensorBuzz's CI tenant-pool budget changelog. The batch must stay bounded by the
+  // driver's own `maxRowsPerInsert` chunking, never by the version count.
+  it("baselines a version set larger than maxRowsPerInsert in chunked batched INSERTs", async () => {
+    const {cleanup, configuration} = await createTenantTestConfiguration("migrations-ledger")
+
+    try {
+      const versions = Array.from({length: 600}, (_unused, index) => `batch-baseline-${String(index).padStart(4, "0")}`)
+      const requestTiming = new RequestTiming()
+
+      await configuration.runWithRequestTiming(requestTiming, async () => {
+        await configuration.ensureConnections(async (dbs) => {
+          const recorded = await MigrationsLedger.markApplied(dbs.default, versions)
+
+          expect(recorded).toEqual(versions)
+        })
+      })
+
+      await configuration.ensureConnections(async (dbs) => {
+        expect((await MigrationsLedger.appliedVersions(dbs.default)).sort()).toEqual([...versions].sort())
+      })
+
+      // 600 versions exceed `maxRowsPerInsert` (500), so the writes land as 2 statements.
+      // Measured on this rig: 7 round trips for the whole baseline (ledger existence check,
+      // the CREATE, one read of the existing versions, 2 chunked INSERTs) in ~46 ms.
+      // Recording one INSERT per version needs 605 round trips and measured 6 115 ms.
+      expect(requestTiming.dbQueryCount).toBeLessThanOrEqual(10)
     } finally {
       await cleanup()
     }

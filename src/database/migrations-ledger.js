@@ -196,6 +196,14 @@ export default class MigrationsLedger {
    * Baselines a database's ledger: records each version as applied without running
    * its migration. Idempotent — already-recorded versions are skipped. Ensures the
    * ledger table exists first, then loads the existing set once for the whole batch.
+   *
+   * The versions that are still missing are written through `db#insertMultiple`, so a
+   * baseline costs a handful of round trips instead of one INSERT per version:
+   * `insertMultiple` builds multi-row `INSERT ... VALUES` statements bounded by
+   * `maxRowsPerInsert` / `maxInsertSqlBytes`. That matters on the out-of-band
+   * provisioning paths (`baselineFromDatabase` via `SchemaCloner`), which baseline a
+   * whole application's migration history into every fresh tenant database — one
+   * INSERT per version there means hundreds of round trips per provisioned database.
    * @param {import("./drivers/base.js").default} db - Database whose ledger should be baselined.
    * @param {string[]} versions - Migration versions to record without running them.
    * @returns {Promise<string[]>} The versions that were newly recorded.
@@ -211,9 +219,12 @@ export default class MigrationsLedger {
 
       if (existing.has(normalizedVersion)) continue
 
-      await db.insert({tableName: TABLE_NAME, data: {version: normalizedVersion}})
       existing.add(normalizedVersion)
       recorded.push(normalizedVersion)
+    }
+
+    if (recorded.length > 0) {
+      await db.insertMultiple(TABLE_NAME, ["version"], recorded.map((version) => [version]))
     }
 
     return recorded

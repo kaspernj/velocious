@@ -228,3 +228,21 @@ database: {
   }
 }
 ```
+
+### Baselining a Ledger Out of Band
+
+When a provisioning path advances a database's schema without running migrations — cloning table structure between databases (`SchemaCloner`), or loading a captured structure dump into a fresh tenant or test database — the target's `schema_migrations` ledger must be told those versions are already applied. Otherwise the next `db:migrate` re-runs every migration against a schema that already has them. `MigrationsLedger` owns that record:
+
+```js
+import MigrationsLedger from "velocious/build/src/database/migrations-ledger.js"
+
+// Copy the source's applied set into a target whose schema was advanced out of band.
+await MigrationsLedger.baselineFromDatabase({sourceDb, targetDb})
+
+// Or record an explicit version list on one database.
+await MigrationsLedger.markApplied(db, ["20260101000000", "20260102000000"])
+```
+
+Both are idempotent: already-recorded versions are skipped and only the newly recorded versions are returned.
+
+`markApplied` writes the missing versions through `db#insertMultiple`, so a baseline costs a handful of round trips — one read of the existing ledger plus multi-row `INSERT ... VALUES` statements chunked by `maxRowsPerInsert` (default 500) and `maxInsertSqlBytes` (default 1 MiB) — instead of one `INSERT` per version. That matters on the out-of-band provisioning paths, which baseline an application's whole migration history into **every** fresh tenant database: at ~280 applied versions per tenant, one `INSERT` per version is ~280 round trips per provisioned database. `recordVersion` remains the single-version path used by the migrator's per-migration hot loop, where a targeted existence check keeps each step cheap.
